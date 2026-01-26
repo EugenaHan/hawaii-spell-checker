@@ -3,9 +3,11 @@
 
 import re
 import sys
+import io
 from docx import Document
 from pptx import Presentation
 from hawaiian_dict import HawaiianDict
+import openpyxl
 
 
 def process_text_content(text, dict_agent):
@@ -373,6 +375,171 @@ def scan_pptx(file_path, dict_agent):
         import traceback
         traceback.print_exc()
         return []
+
+
+def scan_excel(file, dict_agent):
+    """
+    扫描 Excel 文件，返回修改后的文件字节流和检测到的错误列表
+    
+    函数逻辑：
+    1. 使用 openpyxl.load_workbook(file) 加载 Excel 文件
+    2. 遍历每一个 Sheet (工作表)
+    3. 遍历每一个 Cell (单元格)
+    4. 检查单元格的值，如果是字符串，则进行检查
+    5. 使用与 text 处理类似的逻辑（基于 regex 拆分单词）去匹配 dict_agent
+    6. 如果发现错误，记录错误信息并在内存中修改单元格的值
+    7. 保存到 BytesIO 对象并返回
+    
+    Args:
+        file: Excel 文件对象（可以是文件路径或文件对象）
+        dict_agent: HawaiianDict 实例
+        
+    Returns:
+        tuple: (processed_file_bytes, detected_errors)
+            - processed_file_bytes: BytesIO 对象，包含修改后的 Excel 文件
+            - detected_errors: 检测到的错误列表，每个错误包含：
+                - original: 原始单词
+                - suggestion: 建议单词
+                - context: 上下文（格式：[Sheet名: 单元格坐标] 原文内容）
+                - location: 定位信息
+    """
+    print("=" * 60, flush=True)
+    print("scan_excel 函数被调用！", flush=True)
+    sys.stdout.flush()
+    
+    try:
+        # 处理文件路径（用于错误记录）
+        if isinstance(file, str):
+            file_path_str = file
+        elif hasattr(file, 'name'):
+            file_path_str = file.name
+        else:
+            file_path_str = str(file)
+        
+        # 如果 file 是文件对象，确保指针在开头
+        if hasattr(file, 'seek'):
+            file.seek(0)
+        
+        # 加载 Excel 工作簿
+        print("打开 Excel 文件...", flush=True)
+        sys.stdout.flush()
+        workbook = openpyxl.load_workbook(file)
+        print(f"Excel 文件已打开，共 {len(workbook.sheetnames)} 个工作表", flush=True)
+        sys.stdout.flush()
+        
+        detected_errors = []
+        
+        # 遍历每一个工作表
+        for sheet_name in workbook.sheetnames:
+            sheet = workbook[sheet_name]
+            print(f"处理工作表: {sheet_name}...", flush=True)
+            sys.stdout.flush()
+            
+            # 遍历每一个单元格
+            for row in sheet.iter_rows():
+                for cell in row:
+                    # 检查单元格的值是否为字符串
+                    if cell.value is not None and isinstance(cell.value, str):
+                        cell_text = cell.value
+                        
+                        # 如果单元格为空字符串，跳过
+                        if not cell_text.strip():
+                            continue
+                        
+                        # 使用与 process_text_content 类似的逻辑处理文本
+                        # 使用正则表达式拆分文本，保留格式
+                        pattern = r'([a-zA-Z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\u02BB\u0100-\u02AF]+)'
+                        tokens = re.split(pattern, cell_text)
+                        
+                        corrected_tokens = []
+                        cell_has_changes = False
+                        
+                        for token in tokens:
+                            if not token:
+                                corrected_tokens.append(token)
+                                continue
+                            
+                            # 检查是否是单词
+                            if re.match(r'^[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\u02BB\u0100-\u02AF]+$', token):
+                                original_word = token
+                                clean_word = _clean_word(original_word)
+                                
+                                # 在字典中查找
+                                if clean_word in dict_agent.cache:
+                                    correct_word = dict_agent.cache[clean_word]
+                                    
+                                    # 只有当原词与字典中的正确拼写不一致时，才进行替换
+                                    if original_word != correct_word:
+                                        # 检查是否真的需要替换
+                                        if original_word.lower() != correct_word.lower() or _has_diacritics_difference(original_word, correct_word):
+                                            # 保留原文的大小写格式
+                                            if _is_title_case(original_word):
+                                                correct_word = _to_title_case(correct_word)
+                                            elif original_word.isupper():
+                                                correct_word = correct_word.upper()
+                                            elif original_word[0].isupper() and len(original_word) > 1 and original_word[1:].islower():
+                                                correct_word = correct_word[0].upper() + correct_word[1:].lower() if correct_word else correct_word
+                                            
+                                            # 记录错误信息
+                                            cell_coordinate = cell.coordinate  # 例如: "A5"
+                                            context = f"[{sheet_name}: {cell_coordinate}] {cell_text}"
+                                            
+                                            error = {
+                                                'original': original_word,
+                                                'suggestion': correct_word,
+                                                'context': context,
+                                                'location': {
+                                                    'type': 'excel_cell',
+                                                    'sheet_name': sheet_name,
+                                                    'cell_coordinate': cell_coordinate,
+                                                    'file_path': file_path_str
+                                                }
+                                            }
+                                            detected_errors.append(error)
+                                            
+                                            # 使用纠错后的单词
+                                            corrected_tokens.append(correct_word)
+                                            cell_has_changes = True
+                                            
+                                            print(f"  -> 建议修改: '{original_word}' -> '{correct_word}' (位置: {sheet_name}:{cell_coordinate})", flush=True)
+                                            sys.stdout.flush()
+                                        else:
+                                            corrected_tokens.append(original_word)
+                                    else:
+                                        corrected_tokens.append(original_word)
+                                else:
+                                    corrected_tokens.append(original_word)
+                            else:
+                                # 非单词（标点、空格等），直接保留
+                                corrected_tokens.append(token)
+                        
+                        # 如果有修改，更新单元格的值
+                        if cell_has_changes:
+                            corrected_text = ''.join(corrected_tokens)
+                            cell.value = corrected_text
+        
+        print(f"扫描完成，共发现 {len(detected_errors)} 个错误", flush=True)
+        sys.stdout.flush()
+        
+        # 保存修改后的工作簿到 BytesIO
+        print("保存修改后的 Excel 文件到内存...", flush=True)
+        sys.stdout.flush()
+        processed_file_bytes = io.BytesIO()
+        workbook.save(processed_file_bytes)
+        processed_file_bytes.seek(0)  # 重置指针到开头
+        
+        print("Excel 文件处理完成", flush=True)
+        sys.stdout.flush()
+        
+        return processed_file_bytes, detected_errors
+        
+    except Exception as e:
+        print(f"CRITICAL ERROR in scan_excel: {e}", flush=True)
+        sys.stdout.flush()
+        import traceback
+        traceback.print_exc()
+        # 返回空 BytesIO 和空错误列表
+        return io.BytesIO(), []
 
 
 def _scan_text(text, dict_agent, location):

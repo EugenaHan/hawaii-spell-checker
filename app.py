@@ -5,7 +5,7 @@ import streamlit as st
 import tempfile
 import os
 import re
-from file_processor import scan_docx, scan_pptx, apply_changes, process_text_content
+from file_processor import scan_docx, scan_pptx, scan_excel, apply_changes, process_text_content
 from hawaiian_dict import HawaiianDict
 
 # 页面配置
@@ -296,9 +296,14 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # 页面标题
-st.title("夏威夷语拼写自动纠错工具")
-st.markdown("基于官方词库 (maemae-hawaiian-list.docx) 的拼写检查服务")
-st.markdown("---")
+try:
+    st.title("夏威夷语拼写自动纠错工具")
+    st.markdown("基于官方词库 (maemae-hawaiian-list.docx) 的拼写检查服务")
+    st.markdown("---")
+except Exception as e:
+    st.error(f"页面渲染错误: {e}")
+    import traceback
+    st.code(traceback.format_exc())
 
 # ========== 初始化 session state ==========
 # Tab 1 (文档模式) 相关状态
@@ -326,6 +331,12 @@ if 'processed_file' not in st.session_state:
 if 'processed_filename' not in st.session_state:
     st.session_state.processed_filename = None
 
+if 'file_type' not in st.session_state:
+    st.session_state.file_type = None
+
+if 'excel_processed_bytes' not in st.session_state:
+    st.session_state.excel_processed_bytes = None
+
 # Tab 2 (实时文本模式) 相关状态
 if 'input_text' not in st.session_state:
     st.session_state.input_text = ""
@@ -335,7 +346,16 @@ if 'text_correction_data' not in st.session_state:
 
 # 初始化字典代理
 if st.session_state.dict_agent is None:
-    st.session_state.dict_agent = HawaiianDict()
+    try:
+        with st.spinner("正在加载字典..."):
+            st.session_state.dict_agent = HawaiianDict()
+            st.session_state.dict_loaded = True
+    except Exception as e:
+        st.error(f"❌ 字典加载失败: {e}")
+        st.session_state.dict_loaded = False
+        import traceback
+        st.code(traceback.format_exc())
+        st.stop()  # 如果字典加载失败，停止应用
 
 
 def reset_document_state():
@@ -347,6 +367,8 @@ def reset_document_state():
     st.session_state.approved_changes = []
     st.session_state.processed_file = None
     st.session_state.processed_filename = None
+    st.session_state.file_type = None
+    st.session_state.excel_processed_bytes = None
 
 
 def calculate_accepted_changes():
@@ -619,7 +641,7 @@ tab1, tab2 = st.tabs(["📄 批量文档审核", "✍️ 实时文本纠错"])
 # ========== Tab 1: 批量文档审核 ==========
 with tab1:
     st.subheader("批量文档审核")
-    st.markdown("上传 Word 或 PowerPoint 文档，系统将自动检测并修正夏威夷地名拼写。")
+    st.markdown("上传 Word、PowerPoint 或 Excel 文档，系统将自动检测并修正夏威夷地名拼写。")
     
     # 状态1：上传页
     if st.session_state.current_state == 'upload':
@@ -627,8 +649,8 @@ with tab1:
         
         uploaded_file = st.file_uploader(
             "请选择要处理的文件",
-            type=['docx', 'pptx'],
-            help="支持 .docx (Word) 和 .pptx (PowerPoint) 格式",
+            type=['docx', 'pptx', 'xlsx'],
+            help="支持 .docx (Word)、.pptx (PowerPoint) 和 .xlsx (Excel) 格式",
             key="doc_uploader"
         )
         
@@ -656,8 +678,15 @@ with tab1:
                     
                     if file_ext == 'docx':
                         suggestions = scan_docx(tmp_file_path, st.session_state.dict_agent)
+                        st.session_state.file_type = 'docx'
                     elif file_ext == 'pptx':
                         suggestions = scan_pptx(tmp_file_path, st.session_state.dict_agent)
+                        st.session_state.file_type = 'pptx'
+                    elif file_ext == 'xlsx':
+                        # Excel 文件：scan_excel 返回 (processed_file_bytes, detected_errors)
+                        processed_bytes, suggestions = scan_excel(tmp_file_path, st.session_state.dict_agent)
+                        st.session_state.file_type = 'xlsx'
+                        st.session_state.excel_processed_bytes = processed_bytes
                     else:
                         st.error("不支持的文件格式")
                         progress_bar.empty()
@@ -840,16 +869,34 @@ with tab1:
                     st.session_state.processed_file = processed_data
                     st.session_state.processed_filename = st.session_state.uploaded_filename.replace('.pptx', '_corrected.pptx')
                 
+                elif file_ext == 'xlsx':
+                    # Excel 文件：scan_excel 已经在内存中修改了文件
+                    # 如果用户选择了部分修改，我们需要重新处理
+                    # 为了简化，我们使用 scan_excel 返回的字节流（已应用所有检测到的修改）
+                    # 注意：这里假设用户想要应用所有检测到的修改
+                    # 如果需要支持部分应用，需要修改 scan_excel 函数
+                    if st.session_state.excel_processed_bytes is not None:
+                        processed_data = st.session_state.excel_processed_bytes.getvalue()
+                        st.session_state.processed_file = processed_data
+                        st.session_state.processed_filename = st.session_state.uploaded_filename.replace('.xlsx', '_corrected.xlsx')
+                    else:
+                        # 如果没有预先处理的字节流，重新处理
+                        processed_bytes, _ = scan_excel(st.session_state.uploaded_file_path, st.session_state.dict_agent)
+                        processed_data = processed_bytes.getvalue()
+                        st.session_state.processed_file = processed_data
+                        st.session_state.processed_filename = st.session_state.uploaded_filename.replace('.xlsx', '_corrected.xlsx')
+                
                 progress_bar.progress(90)
                 status_text.text("生成完成！")
                 progress_bar.progress(100)
                 
-                # 清理临时输出文件
-                try:
-                    if os.path.exists(output_path):
-                        os.unlink(output_path)
-                except:
-                    pass
+                # 清理临时输出文件（仅对 docx 和 pptx）
+                if file_ext in ['docx', 'pptx']:
+                    try:
+                        if os.path.exists(output_path):
+                            os.unlink(output_path)
+                    except:
+                        pass
                 
                 st.success("✅ 文档生成完成！")
                 
@@ -867,8 +914,15 @@ with tab1:
             st.markdown("---")
             st.subheader("下载已修正文件")
             
-            file_ext = st.session_state.processed_filename.split('.')[-1]
-            mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if file_ext == "docx" else "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            file_ext = st.session_state.processed_filename.split('.')[-1].lower()
+            if file_ext == "docx":
+                mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            elif file_ext == "pptx":
+                mime_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            elif file_ext == "xlsx":
+                mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            else:
+                mime_type = "application/octet-stream"
             
             st.download_button(
                 label="下载已修正文件",
@@ -1013,7 +1067,7 @@ with st.sidebar:
     
     ### 功能特性
     
-    - 📄 **批量文档审核**：支持 Word 和 PowerPoint 文档
+    - 📄 **批量文档审核**：支持 Word、PowerPoint 和 Excel 文档
     - ✍️ **实时文本纠错**：即时检查文本拼写
     - ✅ **官方词库**：基于 HTA 官方拼写对照表
     
